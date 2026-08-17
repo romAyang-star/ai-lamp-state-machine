@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-单元测试 - AI Lamp State Machine
+单元测试 - AI Lamp State Machine (v2)
+
+v2 变更：过渡闪烁时长单位为秒；get_lamp_state 支持小数分钟（秒级精度）；
+新增 LampStateMachine（闪烁保底看门狗）。
 """
 
 import unittest
 from lamp_state_machine import (
-    AIState, LampConfig, get_lamp_state,
-    is_in_rest_period, validate_peak_periods
+    AIState, LampConfig, LampStateMachine, get_lamp_state,
+    get_steady_state, is_in_rest_period, validate_peak_periods
 )
 
 
@@ -19,6 +22,7 @@ class TestLampConfig(unittest.TestCase):
         self.assertEqual(config.rest_period_start, 0)
         self.assertEqual(config.rest_period_end, 360)
         self.assertEqual(len(config.peak_periods), 2)
+        self.assertEqual(config.transition_flash_duration, 15.0)  # 秒
 
     def test_invalid_rest_period_start(self):
         with self.assertRaises(ValueError):
@@ -36,6 +40,11 @@ class TestLampConfig(unittest.TestCase):
     def test_invalid_transition_duration(self):
         with self.assertRaises(ValueError):
             LampConfig(transition_flash_duration=-1)
+
+    def test_fractional_transition_duration(self):
+        """过渡时长支持小数秒"""
+        config = LampConfig(transition_flash_duration=0.5)
+        self.assertEqual(config.transition_flash_duration, 0.5)
 
     def test_invalid_flash_freq(self):
         with self.assertRaises(ValueError):
@@ -70,6 +79,11 @@ class TestIsInRestPeriod(unittest.TestCase):
         self.assertTrue(is_in_rest_period(0, 0, 360))
         self.assertFalse(is_in_rest_period(360, 0, 360))
 
+    def test_fractional_minute(self):
+        """小数分钟支持（秒级精度）"""
+        self.assertTrue(is_in_rest_period(359.99, 0, 360))
+        self.assertFalse(is_in_rest_period(360.01, 0, 360))
+
 
 class TestValidatePeakPeriods(unittest.TestCase):
     """测试高峰期时段校验函数"""
@@ -92,7 +106,7 @@ class TestValidatePeakPeriods(unittest.TestCase):
 
 
 class TestGetLampState(unittest.TestCase):
-    """测试核心状态机函数"""
+    """测试核心状态机函数（分钟级行为，过渡时长 60 秒 = 前后各 1 分钟）"""
 
     def setUp(self):
         self.config = LampConfig(
@@ -100,7 +114,7 @@ class TestGetLampState(unittest.TestCase):
             rest_period_start=0,
             rest_period_end=360,       # 00:00–06:00
             peak_periods=[[540, 720]], # 09:00–12:00
-            transition_flash_duration=1,
+            transition_flash_duration=60,   # 秒 -> 前后各 1 分钟
             flash_freq_hz=1.0,
         )
 
@@ -192,7 +206,7 @@ class TestGetLampState(unittest.TestCase):
         config = LampConfig(
             rest_period_enabled=False,
             peak_periods=[[0, 360]],
-            transition_flash_duration=1,
+            transition_flash_duration=60,
         )
         # 开始后1分钟（[0, 1)）仍处于过渡闪烁
         result = get_lamp_state(0, AIState.IDLE, config)
@@ -206,7 +220,7 @@ class TestGetLampState(unittest.TestCase):
             rest_period_start=530,   # 08:50
             rest_period_end=550,     # 09:10
             peak_periods=[[540, 720]],
-            transition_flash_duration=1,
+            transition_flash_duration=60,
         )
         # 539 本应是过渡闪烁，但处于休息期（08:50–09:10）
         result = get_lamp_state(539, AIState.IDLE, config)
@@ -231,6 +245,215 @@ class TestGetLampState(unittest.TestCase):
         self.assertIn("flash_freq_hz", result)
         self.assertIsInstance(result["pwm_brightness"], int)
         self.assertTrue(0 <= result["pwm_brightness"] <= 100)
+
+
+class TestFifteenSecondWindows(unittest.TestCase):
+    """测试 15 秒过渡窗口（默认配置 transition_flash_duration=15 秒）"""
+
+    def setUp(self):
+        self.config = LampConfig(
+            rest_period_enabled=False,
+            peak_periods=[[540, 720]],   # 09:00–12:00
+            transition_flash_duration=15,  # 15 秒
+            flash_freq_hz=2.0,
+        )
+
+    def test_before_peak_start_window(self):
+        """高峰开始前 15 秒内闪烁"""
+        # 539.74 (08:59:44.4) 在窗口外 -> 绿灯常亮
+        result = get_lamp_state(539.74, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "GREEN")
+        self.assertEqual(result["mode"], "ON")
+        # 539.75 (08:59:45) 窗口开始 -> 红灯闪烁
+        result = get_lamp_state(539.75, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "RED")
+        self.assertEqual(result["mode"], "FLASH")
+        self.assertEqual(result["flash_freq_hz"], 2.0)
+        # 539.99 (08:59:59.4) 仍在窗口内
+        result = get_lamp_state(539.99, AIState.IDLE, self.config)
+        self.assertEqual(result["mode"], "FLASH")
+
+    def test_after_peak_start_window(self):
+        """高峰开始后 15 秒内闪烁"""
+        # 540.0 (09:00:00) 窗口开始 -> 红灯闪烁
+        result = get_lamp_state(540.0, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "RED")
+        self.assertEqual(result["mode"], "FLASH")
+        # 540.1 (09:00:06) 仍在窗口内
+        result = get_lamp_state(540.1, AIState.IDLE, self.config)
+        self.assertEqual(result["mode"], "FLASH")
+        # 540.25 (09:00:15) 窗口结束 -> 红灯常亮
+        result = get_lamp_state(540.25, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "RED")
+        self.assertEqual(result["mode"], "ON")
+        self.assertEqual(result["flash_freq_hz"], None)
+
+    def test_before_peak_end_window(self):
+        """高峰结束前 15 秒内闪烁"""
+        # 719.74 在窗口外 -> 红灯常亮
+        result = get_lamp_state(719.74, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "RED")
+        self.assertEqual(result["mode"], "ON")
+        # 719.75 窗口开始 -> 绿灯闪烁
+        result = get_lamp_state(719.75, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "GREEN")
+        self.assertEqual(result["mode"], "FLASH")
+
+    def test_after_peak_end_window(self):
+        """高峰结束后 15 秒内闪烁"""
+        # 720.0 (12:00:00) -> 绿灯闪烁
+        result = get_lamp_state(720.0, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "GREEN")
+        self.assertEqual(result["mode"], "FLASH")
+        # 720.1 -> 仍闪烁
+        result = get_lamp_state(720.1, AIState.IDLE, self.config)
+        self.assertEqual(result["mode"], "FLASH")
+        # 720.25 (12:00:15) 窗口结束 -> 绿灯常亮
+        result = get_lamp_state(720.25, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "GREEN")
+        self.assertEqual(result["mode"], "ON")
+
+    def test_total_window_is_30_seconds(self):
+        """单次过渡总闪烁时长 = 15 秒前 + 15 秒后 = 30 秒"""
+        d = self.config.transition_flash_duration
+        self.assertEqual(2 * d, 30.0)
+
+    def test_flash_freq_passthrough(self):
+        """闪烁频率透传给输出"""
+        result = get_lamp_state(539.8, AIState.IDLE, self.config)
+        self.assertEqual(result["flash_freq_hz"], 2.0)
+
+
+class TestSteadyState(unittest.TestCase):
+    """测试 get_steady_state（闪烁保底用的稳定状态）"""
+
+    def setUp(self):
+        self.config = LampConfig(
+            rest_period_enabled=True,
+            rest_period_start=0,
+            rest_period_end=360,
+            peak_periods=[[540, 720]],
+            transition_flash_duration=15,
+        )
+
+    def test_alert(self):
+        self.assertEqual(get_steady_state(100, AIState.ALERT, self.config)["color"], "RED")
+
+    def test_rest(self):
+        result = get_steady_state(100, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "OFF")
+
+    def test_busy(self):
+        self.assertEqual(get_steady_state(600, AIState.BUSY, self.config)["color"], "YELLOW")
+
+    def test_idle_in_peak(self):
+        # 即使处于过渡窗口内（540.1，高峰开始后 15 秒内），稳定状态也是红灯常亮（边界瞬间切换）
+        result = get_steady_state(540.1, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "RED")
+        self.assertEqual(result["mode"], "ON")
+
+    def test_idle_before_peak_transition(self):
+        # 高峰开始前 15 秒窗口内（539.8），稳定状态仍是绿灯常亮（尚未入峰）
+        result = get_steady_state(539.8, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "GREEN")
+        self.assertEqual(result["mode"], "ON")
+
+    def test_idle_outside_peak(self):
+        result = get_steady_state(800, AIState.IDLE, self.config)
+        self.assertEqual(result["color"], "GREEN")
+        self.assertEqual(result["mode"], "ON")
+
+
+class TestLampStateMachine(unittest.TestCase):
+    """测试 LampStateMachine：闪烁保底看门狗"""
+
+    def setUp(self):
+        # 注入可控制的时钟
+        self.clock = {"t": 1000.0}
+        self.config = LampConfig(
+            rest_period_enabled=False,
+            peak_periods=[[540, 720]],
+            transition_flash_duration=15,
+        )
+        self.machine = LampStateMachine(
+            config=self.config,
+            max_flash_seconds=30.0,
+            now_fn=lambda: self.clock["t"],
+        )
+
+    def advance(self, seconds):
+        self.clock["t"] += seconds
+
+    def test_normal_flash_within_limit(self):
+        """30 秒内闪烁正常保持"""
+        # 处于"高峰开始前"过渡窗口
+        self.machine.update(539.8, AIState.IDLE)   # 进入闪烁
+        self.advance(10)
+        result = self.machine.update(539.8, AIState.IDLE)
+        self.assertEqual(result["mode"], "FLASH")
+
+    def test_flash_timeout_triggers_steady(self):
+        """连续闪烁超过 30 秒 -> 自动回到稳定状态"""
+        self.machine.update(539.8, AIState.IDLE)   # 进入闪烁 (t=1000)
+        self.advance(29)
+        result = self.machine.update(539.8, AIState.IDLE)
+        self.assertEqual(result["mode"], "FLASH")  # 29 秒内仍闪烁
+        self.advance(2)                            # 累计 31 秒 > 30
+        result = self.machine.update(539.8, AIState.IDLE)
+        self.assertEqual(result["mode"], "ON")     # 保底触发 -> 常亮
+        self.assertEqual(result["color"], "GREEN") # 窗口内稳态是绿（未入峰）
+
+    def test_suppression_after_timeout(self):
+        """保底触发后 60 秒内抑制闪烁"""
+        self.machine.update(539.8, AIState.IDLE)
+        self.advance(31)
+        result = self.machine.update(539.8, AIState.IDLE)
+        self.assertEqual(result["mode"], "ON")
+        # 抑制期内即使仍在窗口也不闪烁
+        self.advance(30)
+        result = self.machine.update(539.8, AIState.IDLE)
+        self.assertEqual(result["mode"], "ON")
+        # 60 秒后抑制解除，重新允许闪烁
+        self.advance(31)
+        result = self.machine.update(539.8, AIState.IDLE)
+        self.assertEqual(result["mode"], "FLASH")
+
+    def test_timeout_callback_fired(self):
+        """保底触发时回调被调用"""
+        fired = []
+        machine = LampStateMachine(
+            config=self.config,
+            max_flash_seconds=30.0,
+            now_fn=lambda: self.clock["t"],
+            on_timeout=lambda raw: fired.append(raw),
+        )
+        machine.update(539.8, AIState.IDLE)
+        self.advance(31)
+        machine.update(539.8, AIState.IDLE)
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(fired[0]["mode"], "FLASH")
+
+    def test_non_flash_resets_timer(self):
+        """非闪烁状态重置闪烁计时"""
+        self.machine.update(539.8, AIState.IDLE)   # 闪烁开始
+        self.advance(20)
+        # 离开窗口 -> 非闪烁
+        result = self.machine.update(541.0, AIState.IDLE)
+        self.assertEqual(result["mode"], "ON")
+        # 再进入闪烁 -> 计时重新开始
+        self.advance(1)
+        result = self.machine.update(539.9, AIState.IDLE)
+        self.assertEqual(result["mode"], "FLASH")
+        self.advance(29)
+        result = self.machine.update(539.9, AIState.IDLE)
+        self.assertEqual(result["mode"], "FLASH")  # 重新计时，未超时
+
+    def test_alert_never_flashes(self):
+        """ALERT 不受闪烁保底影响，始终红灯常亮"""
+        self.advance(100)
+        result = self.machine.update(539.8, AIState.ALERT)
+        self.assertEqual(result["color"], "RED")
+        self.assertEqual(result["mode"], "ON")
 
 
 if __name__ == "__main__":
