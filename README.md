@@ -59,11 +59,9 @@ ai-lamp-state-machine/
 
 ```bash
 # 直接复制源码到项目中即可，无第三方依赖
-git clone https://github.com/your-username/ai-lamp-state-machine.git
+git clone https://github.com/romAyang-star/ai-lamp-state-machine.git
 cd ai-lamp-state-machine
 ```
-
-> 将 `your-username` 替换为你自己的 GitHub 用户名。
 
 ### 基本用法
 
